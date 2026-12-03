@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::TextServices::{ITfComposition, ITfContext};
@@ -11,6 +12,14 @@ use crate::com::candidate_list::CandidateList;
 use crate::com::candidates::{CandidateWindow, Style};
 use crate::com::log::log;
 use crate::com::service::SharedClient;
+
+/// 锚点作为「上一个词的末位置」可作兜底的时长。连续输入时跨段间隔通常几百毫秒；
+/// 超过该间隔说明用户可能已把光标移到别处，此时鼠标位置更接近新光标。
+const ANCHOR_TTL: Duration = Duration::from_millis(2000);
+
+/// 每一键的补报上限：轮询拍间隔 80 ms，六次约半秒，足以等到 AutoCAD 这类宿主完成组句文字排版，
+/// 同时避免对始终不给光标的宿主持续空转。
+const MAX_ANCHOR_RETRIES: u8 = 6;
 
 /// `TextService`、编辑会话、组句 sink、轮询定时器之间共享的组句状态（STA 单线程，`Rc` 传递）。
 pub(crate) struct Shared {
@@ -29,8 +38,19 @@ pub(crate) struct Shared {
     /// 否则会把系统自己的自动重复打断，没在组句时长按退格就只删得掉一个字（issue #932）。
     emptied_backspace: Cell<bool>,
 
-    /// 这一段最近报给 Server 的候选窗锚点：之后量不到光标时沿用它，不追着鼠标走。组句结束时清掉。
+    /// 该输入框最近一次量到的可信锚点：后续量不到光标时沿用它，不跟随鼠标。
+    /// 跨段保留（上一个词的末位置是下一词首键唯一可用的兜底，#167），换上下文或失焦时清除。
     anchor: Cell<Option<ScreenRect>>,
+
+    /// `anchor` 的记录时间：兜底只接受刚打完上一个词的位置；
+    /// 间隔过长时用户多半已点击别处，此时鼠标位置更接近新光标。
+    anchor_at: Cell<Option<Instant>>,
+
+    /// 上一拍报位置时未量到可信矩形：由轮询定时器隔一拍补报（#167）。
+    anchor_retry: Cell<bool>,
+
+    /// 本键已补报的次数：避免对始终不给光标的宿主持续重试。
+    anchor_retries: Cell<u8>,
 
     /// 这一段的输入框状态（私密与否、光标前文）已经报给 Server 了。
     /// 行内模式下靠「组句刚起」判断，`preedit = window` 模式应用里没有组句，得另记一个标记。
@@ -88,6 +108,9 @@ impl Shared {
             composing: Cell::new(false),
             emptied_backspace: Cell::new(false),
             anchor: Cell::new(None),
+            anchor_at: Cell::new(None),
+            anchor_retry: Cell::new(false),
+            anchor_retries: Cell::new(0),
             context_reported: Cell::new(false),
             private: Cell::new(false),
             text_box: Cell::new(false),
@@ -130,6 +153,9 @@ impl Shared {
         };
         if !same {
             self.private.set(false);
+            // 换了文档或输入框：上一个输入框的位置在此没有意义，清除。
+            self.set_anchor(None);
+            self.reset_anchor_retry();
         }
         *slot = context;
     }
@@ -174,11 +200,12 @@ impl Shared {
         if value {
             self.emptied_backspace.set(false);
         }
-        // 组句结束：下一段重新报输入框状态、重新定锚点；进程内候选窗一并收起。
+        // 组句结束：下一段重新报输入框状态；进程内候选窗一并收起。
+        // 这里不清锚点：同一输入框内上一个词的末位置，是下一词首键唯一可用的兜底
+        //（Firefox / AutoCAD 首键都量不到可信矩形，见 #167）。换上下文或失焦时才清。
         if !value {
             self.text_box.set(false);
             self.context_reported.set(false);
-            self.anchor.set(None);
             self.hide_remote_candidates();
         }
     }
@@ -187,8 +214,43 @@ impl Shared {
         self.anchor.get()
     }
 
+    /// 仍可作兜底的锚点：只接受近期记录的。间隔过久说明用户可能已点击别处，鼠标位置更接近新光标。
+    pub(crate) fn anchor_fresh(&self) -> Option<ScreenRect> {
+        let age = self.anchor_at.get()?.elapsed();
+        if age > ANCHOR_TTL {
+            return None;
+        }
+        self.anchor.get()
+    }
+
     pub(crate) fn set_anchor(&self, anchor: Option<ScreenRect>) {
         self.anchor.set(anchor);
+        self.anchor_at.set(anchor.map(|_| Instant::now()));
+    }
+
+    /// 本键是否待补报：上一拍未量到可信矩形时置位（#167）。
+    pub(crate) fn anchor_retry(&self) -> bool {
+        self.anchor_retry.get()
+    }
+
+    pub(crate) fn set_anchor_retry(&self, value: bool) {
+        self.anchor_retry.set(value);
+    }
+
+    /// 每键重新计数。
+    pub(crate) fn reset_anchor_retry(&self) {
+        self.anchor_retry.set(false);
+        self.anchor_retries.set(0);
+    }
+
+    /// 记一次补报；超过上限返回 `false`。
+    pub(crate) fn count_anchor_retry(&self) -> bool {
+        let next = self.anchor_retries.get() + 1;
+        if next > MAX_ANCHOR_RETRIES {
+            return false;
+        }
+        self.anchor_retries.set(next);
+        true
     }
 
     pub(crate) fn context_reported(&self) -> bool {
@@ -325,7 +387,7 @@ impl Shared {
     }
 
     /// clone 出来再用，别把 `borrow()` 挂在 match 上（分支里再 `borrow_mut` 会 panic）。
-    pub(super) fn composition(&self) -> Option<ITfComposition> {
+    pub(crate) fn composition(&self) -> Option<ITfComposition> {
         self.composition.borrow().clone()
     }
 
@@ -342,6 +404,9 @@ impl Shared {
         self.composing.set(false);
         self.text_box.set(false);
         self.translating.set(false);
+        // 失焦或应用终止组句：可能已换窗口，不再沿用位置。
+        self.set_anchor(None);
+        self.reset_anchor_retry();
         self.candidate_list.end();
         self.hide_remote_candidates();
         self.hide_candidates();

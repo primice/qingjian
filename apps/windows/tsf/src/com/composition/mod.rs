@@ -20,7 +20,10 @@ use qingjian_platform::protocol::{CaretEdit, Frame, PreeditKind};
 
 pub(crate) use self::shared::Shared;
 use self::sink::CompositionSink;
-use super::edit::{InputContext, caret_rect, input_context, measured_rect, mouse_screen_rect};
+use super::edit::{
+    AnchorSource, InputContext, caret_rect, input_context, last_line_height, measured_rect,
+    mouse_screen_rect, pick_anchor, plausible,
+};
 use super::key::inject::{caret_by_keys, press_arrow, transitory};
 use super::service::SharedClient;
 
@@ -76,6 +79,21 @@ pub(crate) fn apply(
         shared.set_context_reported(true);
     }
     let input = report_input.then(|| input_context(context, ec));
+    // 段首种子：组句文字尚未写入文档时先量一次插入点，作为本段的初始锚点。
+    // Firefox 对「修改起点及其右侧」的 GetTextExt 返回 TS_E_NOLAYOUT，首键量组句范围必然失败；
+    // 此刻插入点尚未进入改动区，可以正常量到（#167）。
+    shared.reset_anchor_retry();
+    if !preedit.is_empty() && !shared.has_composition() && shared.preedit().is_empty() {
+        let seed = caret_rect(context, ec)
+            .filter(|rect| plausible(*rect, shared.anchor(), last_line_height()));
+        if let Some(rect) = seed {
+            super::log::log(&format!(
+                "候选锚点 来源=种子 rect=({},{},{},{})",
+                rect.left, rect.top, rect.right, rect.bottom
+            ));
+            shared.set_anchor(Some(rect));
+        }
+    }
     // 行内拼音写不进去（个别系统界面宿主拒绝组句范围）不能连累候选窗口：记一笔照常往下走，
     // 候选照旧按帧画，只是应用里看不到行内拼音。
     let inline = if preedit.is_empty() {
@@ -132,8 +150,11 @@ fn report_surrounding(engine: &SharedClient, before: String) {
 }
 
 /// 组句进行中才报位置；组句已收 Server 会按空帧 / `Commit` 自行收窗口。
-/// 量不到光标（Firefox 等应用的 GetTextExt 时灵时不灵）时沿用这一段先前的锚点，一段里第一次就量不到才用鼠标位置，
-/// 也记下来：否则候选窗逐键跟着鼠标跑（#167）。
+///
+/// 选择顺序见 [`pick_anchor`]：本次量到且可信 → 同一输入框上一次可信位置（2 秒内）→ 鼠标。
+/// 两者都不可用时置 [`Shared::anchor_retry`]，由轮询定时器隔一拍补量：Firefox 的
+/// `TS_E_NOLAYOUT`、AutoCAD 的 1×1 点都要等布局算完才给出真矩形（#167）。
+/// 兜底位置不写回锚点，避免污染下一次「沿用」。
 /// 应用（全屏游戏）自己画候选时也不报：Server 没收到位置就不画候选窗。
 ///
 /// 宿主是系统界面（开始屏幕 / 任务栏搜索 / 商店应用）时改由**本进程**画候选窗：那些宿主的 z-band
@@ -154,24 +175,44 @@ fn report_caret(shared: &Shared, engine: &SharedClient, context: &ITfContext, ec
         None if shared.composing() => caret_rect(context, ec),
         None => return,
     };
-    let rect = match measured {
-        Some(rect) => rect,
-        None => match shared.anchor() {
-            Some(rect) => {
-                super::log::log("候选锚点 来源=沿用本段");
-                rect
-            }
-            None => {
-                super::log::log("候选锚点 来源=鼠标回退");
-                mouse_screen_rect()
-            }
-        },
-    };
-    shared.set_anchor(Some(rect));
+    // 判断「点」型矩形是否可信需要参照：过期的 `anchor` 仍可作参照，兜底位置只取新鲜的。
+    let remembered = shared.anchor();
+    let fallback = shared.anchor_fresh();
+    // 只接受「像一段文字」的矩形：应用在组句刚建时会返回 1×1 的点（AutoCAD 在屏幕角），
+    // 与上次可信位置相距一屏以上的点一律不认，宁可沿用上次位置（#167）。
+    let trusted = measured.filter(|rect| plausible(*rect, remembered, last_line_height()));
+    let (rect, source) = pick_anchor(trusted, fallback, mouse_screen_rect);
     // 系统界面宿主：候选窗在本进程画，不报位置（报了 Server 那扇也是被盖住，白白多一扇窗）。
     // 窗建不出来时仍退回 Server 那条路：宁可被盖住，也好过完全没有候选。
     let host = context_window(context);
-    if host != 0 && super::candidates::immersive_host(host) {
+    let immersive = host != 0 && super::candidates::immersive_host(host);
+    match source {
+        AnchorSource::Measured => {
+            shared.set_anchor(Some(rect));
+            shared.set_anchor_retry(false);
+        }
+        // 本拍未量到可信矩形：先按兜底摆放，再由轮询定时器隔一拍补量（布局通常几十毫秒完成）。
+        // 兜底位置不写入锚点：鼠标点与过期位置都不能污染下一次「沿用」。
+        AnchorSource::Remembered => {
+            super::log::log("候选锚点 来源=沿用本段");
+            shared.set_anchor_retry(true);
+        }
+        // 仅剩鼠标可退：普通宿主本拍不报位置。首键量不到真矩形的宿主（Firefox 的 TS_E_NOLAYOUT、
+        // AutoCAD 的屏幕角残片）几十毫秒后即可量到，等补报后再画，避免候选窗先在鼠标处闪一下
+        // 再跳回光标（#167）。补报用尽仍失败时由轮询以鼠标位置兜最后一次；系统界面宿主的
+        // 进程内候选窗无法延后创建，仍按原方式先画。
+        AnchorSource::Mouse => {
+            if immersive {
+                super::log::log("候选锚点 来源=鼠标回退");
+            } else {
+                super::log::log("候选锚点 来源=鼠标回退（先不画，等补报）");
+                shared.set_anchor_retry(true);
+                return;
+            }
+            shared.set_anchor_retry(true);
+        }
+    }
+    if immersive {
         shared.show_remote_candidates(rect, host);
     }
     if shared.remote_active() {
